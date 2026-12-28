@@ -36,8 +36,11 @@ demuxer wav
 demuxer srt
 demuxer ass
 demuxer webvtt
+filter acompressor
+filter alimiter
 filter aresample
 filter atempo
 filter equalizer
+filter lowshelf
 filter bwdif
 filter yadif

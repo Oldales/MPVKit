@@ -170,4 +170,8 @@ fi
 check session session "$HERE/media/tone.flac"
 result session "session: "
 
+# 7. The black bars in the picture, measured by the AVFoundation video output, and only when asked for.
+check bars bars "$HERE/media/bars.mp4"
+result bars "bars: "
+
 [ "$FAILURES" -eq 0 ]

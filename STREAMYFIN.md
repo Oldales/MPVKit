@@ -3,7 +3,33 @@
 `main` follows [mpvkit/MPVKit](https://github.com/mpvkit/MPVKit) with as few differences as
 possible, all listed here. Everything not listed is upstream's file, as is.
 
-## Our differences from upstream
+## Vera's differences from streamyfin/MPVKit
+
+[Oldales/MPVKit](https://github.com/Oldales/MPVKit) is a thin fork of streamyfin/MPVKit for
+[Vera](https://github.com/Oldales/vera)'s iPhone and iPad app. `main` stays streamyfin's, as is; what is ours is on
+`vera/player-upgrade`, and only this:
+
+| Where | What | Why |
+| --- | --- | --- |
+| streamyfin's open pull requests #4, #5, #12 and #16 | Merged with their authors' commits. #4, #5 and #12 all change `0100-vo-avfoundation.patch`, so they were merged on the `vo_avfoundation.m` it creates | Two subtitles at once, the right shape for anamorphic video, frames shown when mpv schedules them, 5.1 and 7.1 on routes that name no layout. Drop each merge once streamyfin has it |
+| `main.swift`, `Checks/expected-features.txt` | FFmpeg's `acompressor`, `alimiter` and `lowshelf` filters, all LGPL | Vera's Night mode and Dialogue boost |
+| `…/libmpv/0110-vo-avfoundation-black-bars.patch` | `--avfoundation-measure-bars`, off by default: tells the host, through `user-data/avfoundation/bars`, how wide the black bars in the picture are. A patch of its own, so `0100` stays streamyfin's | Vera's Remove black bars. FFmpeg's `cropdetect` is GPL and can't read VideoToolbox frames |
+| `Checks/` | The bars of a small letterboxed clip (`media/bars.mp4`, made with FFmpeg's `testsrc2`) | |
+| `.github/workflows/mpvkit.yml` | `macos-26` instead of `xcode-27` | Vera builds on the same runner, and `xcode-27` often has none free |
+| `MPVKit.podspec`, `RELEASE_NOTES.md` | This fork's address and notes | |
+
+Not taken: #13's E-AC-3 passthrough (its layout half is #16), #11, #2 and #3, which Vera doesn't use; and
+[MPVUI](https://github.com/LePips/MPVUI)'s native Dolby Vision patches for FFmpeg. On n9.1 `0002` applies, but `0003` and `0005` don't
+(`configure`, and `videotoolbox.c` for `0005`), `0003` needs FFmpeg linked with libdovi, and what they hand over is read by MPVUI's own
+video output, not by `0100`. They need a port of both sides, tried on an iPhone: the simulator has no Dolby Vision decoder.
+
+An app must leave the layer's control timebase running at rate 1 and never write it (#12).
+
+A release for Vera is a test build (below) from `vera/player-upgrade` with the `test_name` `vera1`, `vera2`, …: `1.1.1-av1-vera1`.
+Vera's `ios/Packages/MPVKit/Package.swift` names its zip and sha256. Never push to `main` here except to follow streamyfin: a push
+there publishes.
+
+## streamyfin's differences from upstream
 
 | Where | What | Why |
 | --- | --- | --- |

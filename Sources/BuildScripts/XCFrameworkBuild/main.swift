@@ -760,13 +760,13 @@ private class BuildFFMPEG: BaseBuild {
 
         // ./configure --list-filters
         "--disable-filters",
-        "--enable-filter=aformat", "--enable-filter=amix", "--enable-filter=anull", "--enable-filter=aresample",
+        "--enable-filter=acompressor", "--enable-filter=aformat", "--enable-filter=alimiter", "--enable-filter=amix", "--enable-filter=anull", "--enable-filter=aresample",
         "--enable-filter=areverse", "--enable-filter=asetrate", "--enable-filter=atempo", "--enable-filter=atrim",
         "--enable-filter=bwdif", "--enable-filter=delogo",
         "--enable-filter=equalizer", "--enable-filter=estdif",
         "--enable-filter=firequalizer", "--enable-filter=format", "--enable-filter=fps",
         "--enable-filter=hflip", "--enable-filter=hwdownload", "--enable-filter=hwmap", "--enable-filter=hwupload",
-        "--enable-filter=idet", "--enable-filter=lenscorrection", "--enable-filter=lut*", "--enable-filter=negate", "--enable-filter=null",
+        "--enable-filter=idet", "--enable-filter=lenscorrection", "--enable-filter=lowshelf", "--enable-filter=lut*", "--enable-filter=negate", "--enable-filter=null",
         "--enable-filter=overlay",
         "--enable-filter=palettegen", "--enable-filter=paletteuse", "--enable-filter=pan",
         "--enable-filter=rotate",

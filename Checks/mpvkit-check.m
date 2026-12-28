@@ -4,9 +4,11 @@
 //   mpvkit-check features <file>            one "<kind> <name>" per line (decoder, demuxer, filter)
 //   mpvkit-check play <url> [name=value...] plays to the end with no output
 //   mpvkit-check session <url>              plays on ao_audiounit in a session the host configured
+//   mpvkit-check bars <file>                the black bars vo_avfoundation measures in Checks/media/bars.mp4
 //
 // Prints one line per check and exits 1 when one of them fails.
 #import <AVFAudio/AVFAudio.h>
+#import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
 #include <MPVKit/MPVKit.h>
 
@@ -42,8 +44,9 @@ static void checkFeatures(const char *path) {
     }
 }
 
-/// Plays `url` until it ends. `onPlaying` runs once, when the first output is up.
-static void play(const char *url, NSDictionary<NSString *, NSString *> *options, void (^onPlaying)(mpv_handle *)) {
+/// Plays `url` until it ends. `onPlaying` runs once, when the first output is up, and `onEnd` when it has ended.
+static void play(const char *url, NSDictionary<NSString *, NSString *> *options, void (^onPlaying)(mpv_handle *),
+                 void (^onEnd)(mpv_handle *)) {
     mpv_handle *mpv = mpv_create();
     mpv_set_option_string(mpv, "config", "no");
     mpv_set_option_string(mpv, "vo", "null");
@@ -74,6 +77,7 @@ static void play(const char *url, NSDictionary<NSString *, NSString *> *options,
     char *version = mpv_get_property_string(mpv, "mpv-version");
     report([end isEqual:@"eof"], [NSString stringWithFormat:@"play: %@ (%s)", end, version ?: "?"]);
     mpv_free(version);
+    if (onEnd) onEnd(mpv);
     mpv_terminate_destroy(mpv);
 }
 
@@ -89,7 +93,37 @@ static void checkSession(const char *url) {
         report(session.routeSharingPolicy == AVAudioSessionRouteSharingPolicyLongFormAudio,
                [NSString stringWithFormat:@"session: policy %ld while playing (1 is longFormAudio)", (long)session.routeSharingPolicy]);
         report([session.mode isEqual:AVAudioSessionModeDefault], [@"session: mode " stringByAppendingString:session.mode]);
+    }, nil);
+}
+
+/// What the video output says about the bars of `file`, 320x180 with 22 black rows above and below, with the
+/// measuring on or off. Not on the main thread: without composite-osd the video output waits for that one.
+static void checkBars(const char *file, BOOL measure) {
+    // (mpv only has its address: it must not go before mpv does)
+    NS_VALID_UNTIL_END_OF_SCOPE AVSampleBufferDisplayLayer *layer = [AVSampleBufferDisplayLayer new];
+    layer.frame = CGRectMake(0, 0, 320, 180);
+    __block NSString *bars = nil;
+    play(file, @{
+        @"ao" : @"null",
+        @"vo" : @"avfoundation",
+        @"wid" : [NSString stringWithFormat:@"%lld", (long long)(intptr_t)(__bridge void *)layer],
+        @"avfoundation-measure-bars" : measure ? @"yes" : @"no",
+    }, nil, ^(mpv_handle *mpv) {
+        // (set by a command the video output queues: mpv may only just be running it)
+        for (int i = 0; i < 20 && !bars; i++) {
+            char *value = mpv_get_property_string(mpv, "user-data/avfoundation/bars");
+            if (value) bars = @(value);
+            mpv_free(value);
+            if (!bars) [NSThread sleepForTimeInterval:0.05];
+        }
     });
+    if (!measure) return report(!bars, [NSString stringWithFormat:@"bars: %@ with the measuring off", bars ?: @"nothing"]);
+    // (a string in user-data reads back as JSON, in quotes; the measure is at most a row short of the bar)
+    int top = -1, bottom = -1, left = -1, right = -1, w = 0, h = 0;
+    sscanf([bars stringByReplacingOccurrencesOfString:@"\"" withString:@""].UTF8String ?: "", "%d %d %d %d %d %d",
+           &top, &bottom, &left, &right, &w, &h);
+    report(top >= 21 && top <= 22 && bottom >= 21 && bottom <= 22 && left == 0 && right == 0 && w == 320 && h == 180,
+           [NSString stringWithFormat:@"bars: %@", bars ?: @"nothing measured"]);
 }
 
 int main(int argc, char **argv) {
@@ -98,7 +132,15 @@ int main(int argc, char **argv) {
         if ([mode isEqual:@"licence"]) checkLicence();
         else if ([mode isEqual:@"features"] && argc > 2) checkFeatures(argv[2]);
         else if ([mode isEqual:@"session"] && argc > 2) checkSession(argv[2]);
-        else if ([mode isEqual:@"play"] && argc > 2) {
+        else if ([mode isEqual:@"bars"] && argc > 2) {
+            const char *file = argv[2];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                checkBars(file, YES);
+                checkBars(file, NO);
+                exit(failures ? 1 : 0);
+            });
+            dispatch_main();
+        } else if ([mode isEqual:@"play"] && argc > 2) {
             NSMutableDictionary *options = [@{@"ao" : @"null", @"ao-null-untimed" : @"yes", @"untimed" : @"yes"} mutableCopy];
             for (int i = 3; i < argc; i++) {
                 NSString *option = @(argv[i]);
@@ -106,9 +148,9 @@ int main(int argc, char **argv) {
                 if (equal.location != NSNotFound)
                     options[[option substringToIndex:equal.location]] = [option substringFromIndex:equal.location + 1];
             }
-            play(argv[2], options, nil);
+            play(argv[2], options, nil, nil);
         } else {
-            fprintf(stderr, "usage: mpvkit-check licence | features <file> | play <url> [name=value...] | session <url>\n");
+            fprintf(stderr, "usage: mpvkit-check licence | features <file> | play <url> [name=value...] | session <url> | bars <file>\n");
             return 2;
         }
     }

@@ -1,0 +1,301 @@
+From: Oldales <54227116+Oldales@users.noreply.github.com>
+Subject: [PATCH] vo_avfoundation: measure black bars that are part of the
+ picture
+
+Off by default. With --avfoundation-measure-bars=yes, which can be set at any
+time, the video output measures the bars of a decoded frame about 2.5 times a
+second and tells the host through the property user-data/avfoundation/bars:
+"<top> <bottom> <left> <right> <width> <height>", in pixels, only when it
+changes. The host decides what to do with it. A frame too dark to tell says
+nothing.
+
+FFmpeg's cropdetect would do this for software frames only, and it is GPL.
+---
+ video/out/avfoundation_bars.h |  99 ++++++++++++++++++++++++++++++++++
+ video/out/vo_avfoundation.m   | 120 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 219 insertions(+)
+
+diff --git a/video/out/avfoundation_bars.h b/video/out/avfoundation_bars.h
+new file mode 100644
+index 0000000..5a65e0e
+--- /dev/null
++++ b/video/out/avfoundation_bars.h
+@@ -0,0 +1,99 @@
++/*
++ * Black bars that are part of the picture (a 2.39:1 film in a 16:9 file).
++ *
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++// Rows and columns of the picture that are looked at, at most.
++#define AVF_BARS_COLS 160
++#define AVF_BARS_ROWS 270
++
++struct avf_bars {
++    int top, bottom, left, right; // in pixels of the picture
++};
++
++// Middle of the i-th of n equal parts of len. n <= len, so no two are the same.
++static inline int avf_bars_at(int i, int n, int len)
++{
++    return (int)(((int64_t)i * 2 + 1) * len / (n * 2));
++}
++
++// Measures the bars in a luma plane. bytes is 1 (8 bit) or 2 (10 bit and more,
++// little endian, in the upper bits, like P010). limit is the highest luma of a
++// black pixel, in 8 bit. A row or column belongs to the picture when more than
++// 1/16 of it is brighter than that, so a hot pixel or noise in a bar is not one.
++//
++// The result is never more than the real bar: it ends at the last dark sample.
++// Returns false for a picture too dark to tell.
++static inline bool avf_measure_bars(const uint8_t *luma, size_t stride,
++                                    int w, int h, int bytes, int limit,
++                                    struct avf_bars *out)
++{
++    if (!luma || w < 16 || h < 16 || (bytes != 1 && bytes != 2) ||
++        stride < (size_t)w * bytes)
++        return false;
++
++    int cols = w < AVF_BARS_COLS ? w : AVF_BARS_COLS;
++    int rows = h < AVF_BARS_ROWS ? h : AVF_BARS_ROWS;
++    int lit_in_col[AVF_BARS_COLS] = {0};
++    int first_row = -1, last_row = -1, lit_rows = 0;
++
++    for (int r = 0; r < rows; r++) {
++        const uint8_t *line = luma + stride * avf_bars_at(r, rows, h);
++        int lit = 0;
++        for (int c = 0; c < cols; c++) {
++            // (the upper byte of a 16 bit sample is its 8 bit value)
++            int v = line[(size_t)avf_bars_at(c, cols, w) * bytes + bytes - 1];
++            if (v > limit) {
++                lit++;
++                lit_in_col[c]++;
++            }
++        }
++        if (lit > cols / 16) {
++            if (first_row < 0)
++                first_row = r;
++            last_row = r;
++            lit_rows++;
++        }
++    }
++
++    int first_col = -1, last_col = -1, lit_cols = 0;
++    for (int c = 0; c < cols; c++) {
++        if (lit_in_col[c] > rows / 16) {
++            if (first_col < 0)
++                first_col = c;
++            last_col = c;
++            lit_cols++;
++        }
++    }
++
++    if (lit_rows < rows / 4 || lit_cols < cols / 4)
++        return false;
++
++    *out = (struct avf_bars){
++        .top = first_row > 0 ? avf_bars_at(first_row - 1, rows, h) + 1 : 0,
++        .bottom = last_row < rows - 1 ? h - avf_bars_at(last_row + 1, rows, h) : 0,
++        .left = first_col > 0 ? avf_bars_at(first_col - 1, cols, w) + 1 : 0,
++        .right = last_col < cols - 1 ? w - avf_bars_at(last_col + 1, cols, w) : 0,
++    };
++    return true;
++}
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 257b74a..05402b4 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -15,12 +15,17 @@
+  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <stdio.h>
++
+ #include <libavutil/hwcontext.h>
+ #include <libavutil/hwcontext_videotoolbox.h>
+ 
+ #include "common/common.h"
++#include "input/input.h"
++#include "options/m_config.h"
+ #include "options/m_option.h"
+ #include "osdep/timer.h"
++#include "avfoundation_bars.h"
+ #include "vo.h"
+ #include "video/mp_image.h"
+ #include "video/hwdec.h"
+@@ -90,8 +95,114 @@ struct priv {
+     // between flushes. Invalid when nothing was enqueued since the last flush.
+     CMTime last_stamp;
+     bool sched_logged;
++
++    // Black bars in the picture, measured while --avfoundation-measure-bars is on
++    struct m_config_cache *bars_opts;
++    int64_t bars_next_ns;       // not measured again before this (mp_time_ns)
++    bool bars_told;             // bars_last is what the host was last told
++    struct avf_bars bars_last;
+ };
+ 
++struct bars_opts {
++    bool measure_bars;
++};
++
++#define OPT_BASE_STRUCT struct bars_opts
++static const struct m_sub_options bars_conf = {
++    .opts = (const struct m_option[]) {
++        // (UPDATE_OSD: turned on while paused, the frame on screen is measured)
++        {"avfoundation-measure-bars", OPT_BOOL(measure_bars), .flags = UPDATE_OSD},
++        {0}
++    },
++    .size = sizeof(struct bars_opts),
++};
++#undef OPT_BASE_STRUCT
++
++#define BARS_INTERVAL_NS MP_TIME_MS_TO_NS(400)
++
++// Highest luma of a black pixel in 8 bit, and the bytes of one sample.
++// False for a format whose first plane isn't plain luma.
++static bool bars_format(OSType format, int *bytes, int *limit)
++{
++    switch (format) {
++    case kCVPixelFormatType_420YpCbCr8Planar:
++    case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
++    case kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange:
++    case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
++        *bytes = 1;
++        *limit = 40;
++        return true;
++    case kCVPixelFormatType_420YpCbCr8PlanarFullRange:
++    case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
++        *bytes = 1;
++        *limit = 28;
++        return true;
++    case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
++    case kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange:
++    case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
++        *bytes = 2;
++        *limit = 40;
++        return true;
++    case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
++        *bytes = 2;
++        *limit = 28;
++        return true;
++    default:
++        return false;
++    }
++}
++
++// Tells the host how wide the black bars of the decoded frame are, as the
++// property user-data/avfoundation/bars: "<top> <bottom> <left> <right> <width>
++// <height>" in pixels, only when it changes. A few thousand samples, 2.5 times a
++// second at most; the frame stays readable by the GPU meanwhile. mpv crops
++// nothing by itself.
++static void measure_bars(struct vo *vo, CVPixelBufferRef pixbuf)
++{
++    struct priv *p = vo->priv;
++
++    m_config_cache_update(p->bars_opts);
++    if (!((struct bars_opts *)p->bars_opts->opts)->measure_bars) {
++        p->bars_next_ns = 0;
++        p->bars_told = false;
++        return;
++    }
++
++    int64_t now = mp_time_ns();
++    if (now < p->bars_next_ns)
++        return;
++    p->bars_next_ns = now + BARS_INTERVAL_NS;
++
++    int bytes, limit;
++    if (!bars_format(CVPixelBufferGetPixelFormatType(pixbuf), &bytes, &limit))
++        return;
++    if (CVPixelBufferLockBaseAddress(pixbuf, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
++        return;
++    int w = (int)CVPixelBufferGetWidthOfPlane(pixbuf, 0);
++    int h = (int)CVPixelBufferGetHeightOfPlane(pixbuf, 0);
++    struct avf_bars bars;
++    bool found = avf_measure_bars(CVPixelBufferGetBaseAddressOfPlane(pixbuf, 0),
++                                  CVPixelBufferGetBytesPerRowOfPlane(pixbuf, 0),
++                                  w, h, bytes, limit, &bars);
++    CVPixelBufferUnlockBaseAddress(pixbuf, kCVPixelBufferLock_ReadOnly);
++
++    if (!found)
++        return;
++    if (p->bars_told && bars.top == p->bars_last.top && bars.bottom == p->bars_last.bottom &&
++        bars.left == p->bars_last.left && bars.right == p->bars_last.right)
++        return;
++    p->bars_told = true;
++    p->bars_last = bars;
++
++    char value[80];
++    snprintf(value, sizeof(value), "%d %d %d %d %d %d",
++             bars.top, bars.bottom, bars.left, bars.right, w, h);
++    MP_VERBOSE(vo, "black bars (top bottom left right width height): %s\n", value);
++    // (no-osd: "set" would write it over the video)
++    mp_input_run_cmd(vo->input_ctx, (const char *[]){
++        "no-osd", "set", "user-data/avfoundation/bars", value, NULL});
++}
++
+ // Helper to sync OSD layer frame with display layer bounds
+ static void sync_osd_layer_frame(struct priv *p)
+ {
+@@ -784,6 +895,7 @@ static int preinit(struct vo *vo)
+     }
+     
+     p->displayLayer = (__bridge AVSampleBufferDisplayLayer *)(intptr_t)(vo->opts->WinID);
++    p->bars_opts = m_config_cache_alloc(vo, vo->global, &bars_conf);
+     
+     MP_VERBOSE(vo, "displayLayer: %p, composite_osd: %s\n", 
+                p->displayLayer, p->composite_osd ? "yes" : "no");
+@@ -1064,6 +1176,9 @@ error:
+         [p->displayLayer enqueueSampleBuffer:buf];
+         CFRelease(buf);
+         
++        // (the decoded frame, without subtitles, and once it's on its way)
++        measure_bars(vo, pixbuf);
++
+         // Release composited output buffer (always owned by us)
+         if (needsRelease)
+             CVPixelBufferRelease(finalBuffer);
+@@ -1140,6 +1255,8 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
+     [p->displayLayer flushAndRemoveImage];
+     p->last_stamp = kCMTimeInvalid;
+     p->sched_logged = false;
++    p->bars_next_ns = 0;
++    p->bars_told = false;
+     
+     // Clear subtitles when video configuration changes
+     clear_subtitle_state(vo);
+@@ -1272,6 +1389,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
+                     CVPixelBufferRelease(composited);
+                 }
+ 
++                measure_bars(vo, pixbuf);
++
+                 if (pixbufNeedsRelease)
+                     CVPixelBufferRelease(pixbuf);
+             }
+@@ -1305,4 +1424,5 @@ const struct vo_driver video_out_avfoundation = {
+     .priv_size = sizeof(struct priv),
+     .options = options,
+     .options_prefix = "avfoundation",
++    .global_opts = &bars_conf,
+ };
